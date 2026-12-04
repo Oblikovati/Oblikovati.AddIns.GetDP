@@ -204,18 +204,19 @@ func (e *Engine) runAndReport(ctx context.Context, studyID string) {
 	e.reportStatus(res.Summary())
 }
 
-// finishStudyRun clears running state and surfaces any unexpected panic on the status bar.
+// finishStudyRun surfaces any unexpected panic on the status bar before clearing running state.
 func (e *Engine) finishStudyRun(studyID string) {
+	if r := recover(); r != nil {
+		e.markStudyDirty(studyID)
+		e.refreshTree()
+		e.reportStatus(fmt.Sprintf("GetDP study crashed: %v", r))
+	}
 	e.mu.Lock()
 	e.running, e.cancelRun = false, nil
 	st := e.studyStates[studyID]
 	st.running = false
 	e.studyStates[studyID] = st
 	e.mu.Unlock()
-	if r := recover(); r != nil {
-		e.refreshTree()
-		e.reportStatus(fmt.Sprintf("GetDP study crashed: %v", r))
-	}
 }
 
 // markStudyDirty marks a study's solved results stale after an edit.

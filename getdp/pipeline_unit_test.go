@@ -4,8 +4,10 @@ package getdp
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -70,23 +72,71 @@ $Elements
 $EndElements
 `
 
-// installFakeSolverScripts writes lightweight deterministic gmsh and getdp shell stubs
-// into t.TempDir() so pure-Go tests exercise meshing, deck staging, solver invocation,
-// .pos/table parsing, 2D legend rendering, and Run Monitor updates without vendor-src builds.
+func TestMain(m *testing.M) {
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(os.Args[0])), ".exe")
+	if base == "gmsh" {
+		runFakeGmshHelper()
+		os.Exit(0)
+	}
+	if base == "getdp" {
+		runFakeGetDPHelper()
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func runFakeGmshHelper() {
+	outPath := ""
+	for i := 1; i+1 < len(os.Args); i++ {
+		if os.Args[i] == "-o" {
+			outPath = os.Args[i+1]
+		}
+	}
+	if outPath != "" {
+		_ = os.WriteFile(outPath, []byte(os.Getenv("OBK_FAKE_GMSH_MSH")), 0o600)
+	}
+}
+
+func runFakeGetDPHelper() {
+	posData := "View \"v\" {\nSS(0,0,0, 0.2,0,0, 0.2,0.01,0, 0,0.01,0){1,0,0,1};\nSS(0,0,0.01, 0.2,0,0.01, 0.2,0.01,0.01, 0,0.01,0.01){1,0,0,1};\n};\n"
+	if ff := os.Getenv("OBK_FAKE_GETDP_FIELD"); ff != "" {
+		_ = os.WriteFile(ff, []byte(posData), 0o600)
+	}
+	if tf := os.Getenv("OBK_FAKE_GETDP_TABLE"); tf != "" {
+		_ = os.WriteFile(tf, []byte("0 29800\n"), 0o600)
+	}
+	fmt.Println("Info    : 0  1.000000e+00")
+	fmt.Println("Info    : 1  2.500000e-09")
+}
+
+// installFakeSolverScripts stages cross-platform gmsh and getdp test-binary shims
+// into t.TempDir() so pure-Go tests run identically on Linux, macOS, and Windows.
 func installFakeSolverScripts(t *testing.T, mshText, fieldFile, tableFile string) {
 	t.Helper()
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawExe, err := os.ReadFile(exePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
 	binDir := t.TempDir()
-	gmshPath := filepath.Join(binDir, "gmsh")
-	gmshScript := "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\ncat << 'EOF' > \"$out\"\n" + mshText + "EOF\n"
-	if err := os.WriteFile(gmshPath, []byte(gmshScript), 0o755); err != nil {
+	gmshPath := filepath.Join(binDir, "gmsh"+ext)
+	getdpPath := filepath.Join(binDir, "getdp"+ext)
+	if err := os.WriteFile(gmshPath, rawExe, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	getdpPath := filepath.Join(binDir, "getdp")
-	posData := "View \"v\" {\nSS(0,0,0, 0.2,0,0, 0.2,0.01,0, 0,0.01,0){1,0,0,1};\nSS(0,0,0.01, 0.2,0,0.01, 0.2,0.01,0.01, 0,0.01,0.01){1,0,0,1};\n};\n"
-	getdpScript := "#!/bin/sh\ncat << 'EOF' > " + fieldFile + "\n" + posData + "EOF\necho '0 29800' > " + tableFile + "\necho 'Info    : 0  1.000000e+00'\necho 'Info    : 1  2.500000e-09'\n"
-	if err := os.WriteFile(getdpPath, []byte(getdpScript), 0o755); err != nil {
+	if err := os.WriteFile(getdpPath, rawExe, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("OBK_FAKE_GMSH_MSH", mshText)
+	t.Setenv("OBK_FAKE_GETDP_FIELD", fieldFile)
+	t.Setenv("OBK_FAKE_GETDP_TABLE", tableFile)
 	t.Setenv("OBK_GMSH_BIN", gmshPath)
 	t.Setenv("OBK_GETDP_BIN", getdpPath)
 }
