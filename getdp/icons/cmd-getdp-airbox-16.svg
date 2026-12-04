@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="Surrounding Air Box">
+  <title>Surrounding Air Box</title>
+  <desc>Toggle bounding air domain for fringing fields.</desc>
+  <g id="layer-body">
+    <rect x="2" y="2" width="12" height="12" rx="1.4" fill="none" class="s-accent-selection-bright" stroke="#2DD4BF" stroke-width="1.15" stroke-dasharray="2.2 1.5"/>
+  </g>
+  <g id="layer-accent">
+    <rect x="5.2" y="5.2" width="5.6" height="5.6" rx="0.8" class="f-icon-mod-front s-icon-mod-stroke" fill="#8172FA" stroke="#1D1840" stroke-width="0.9"/>
+  </g>
+</svg>

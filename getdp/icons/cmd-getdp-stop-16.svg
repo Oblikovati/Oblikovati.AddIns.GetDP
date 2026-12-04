@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="Stop Solver">
+  <title>Stop Solver</title>
+  <desc>Abort active GetDP solver process.</desc>
+  <g id="layer-body">
+    <circle cx="8" cy="8" r="6.0" class="f-status-error" fill="#F43F5E" stroke="#380D16" stroke-width="1.0"/>
+  </g>
+  <g id="layer-accent">
+    <rect x="5.4" y="5.4" width="5.2" height="5.2" rx="0.7" fill="#FFFFFF"/>
+  </g>
+</svg>

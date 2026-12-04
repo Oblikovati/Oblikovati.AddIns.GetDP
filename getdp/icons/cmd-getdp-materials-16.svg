@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="Material Library">
+  <title>Material Library</title>
+  <desc>Conductivity and thermal properties.</desc>
+  <g id="layer-body">
+    <circle cx="8" cy="8" r="5.8" class="f-icon-body-front s-icon-body-stroke" fill="#9EA6B8" stroke="#181B22" stroke-width="1.0"/>
+  </g>
+  <g id="layer-accent">
+    <path d="M8,2.2 A5.8,5.8 0 0 1 13.8,8 H8 Z" class="f-icon-surf-front" fill="#F59E0B"/>
+    <path d="M8,8 H2.2 A5.8,5.8 0 0 0 8,13.8 Z" class="f-icon-mod-front" fill="#8172FA"/>
+  </g>
+</svg>

@@ -3,12 +3,14 @@
 package getdp
 
 import (
+	"reflect"
 	"strings"
 	"testing"
+
+	"oblikovati.org/api/types"
+	"oblikovati.org/api/wire"
 )
 
-// TestEveryCommandHasARibbonSpot keeps the layout map exhaustive: a command missing a
-// spot would land unglyphed on an unnamed panel.
 func TestEveryCommandHasARibbonSpot(t *testing.T) {
 	for _, c := range getdpCommands {
 		spot, ok := getdpRibbonSpots[c.id]
@@ -36,7 +38,6 @@ func commandRegistered(id string) bool {
 	return false
 }
 
-// TestPanelsAreTheWorkflowSet pins the panel names to the spec's workflow order set.
 func TestPanelsAreTheWorkflowSet(t *testing.T) {
 	allowed := map[string]bool{}
 	for _, p := range getdpPanels {
@@ -49,16 +50,20 @@ func TestPanelsAreTheWorkflowSet(t *testing.T) {
 	}
 }
 
-// TestFlyoutVariantsArePopupOnly keeps the physics/BC variants off the panels: they
-// are reachable through their flyout heads only.
 func TestFlyoutVariantsArePopupOnly(t *testing.T) {
-	for _, id := range []string{
+	popupIDs := []string{
 		NewElectrokineticsCommandID, NewThermalCommandID, NewThermalTransientCommandID,
 		AddVoltageCommandID, AddCurrentCommandID, AddTemperatureCommandID,
 		AddHeatFluxCommandID, AddConvectionCommandID,
-	} {
-		if spot := getdpRibbonSpots[id]; spot.panel != "" {
+		DemoBusbarCommandID, DemoHeatSinkCommandID, DemoCapacitorCommandID,
+	}
+	for _, id := range popupIDs {
+		spot := getdpRibbonSpots[id]
+		if spot.panel != "" {
 			t.Errorf("flyout variant %q placed directly on panel %q", id, spot.panel)
+		}
+		if spot.placement != types.PlacementPopupItem {
+			t.Errorf("flyout variant %q placement = %v, want PlacementPopupItem", id, spot.placement)
 		}
 		if !inAnyFlyout(id) {
 			t.Errorf("flyout variant %q not listed in any popup's items", id)
@@ -77,39 +82,88 @@ func inAnyFlyout(id string) bool {
 	return false
 }
 
-// TestPaneledCommandsRegisterOnGetDPTab drives RegisterCommands through the recording
-// host and asserts every paneled command lands on the GetDP tab (popup-only variants
-// carry no tab).
-func TestPaneledCommandsRegisterOnGetDPTab(t *testing.T) {
+func TestPaneledCommandsRegisterAcrossPartAndAssemblyRibbons(t *testing.T) {
 	h := &recordingHost{}
 	if err := NewEngine(h).RegisterCommands(); err != nil {
 		t.Fatalf("RegisterCommands: %v", err)
 	}
-	tabs := h.createdCommandTabs()
-	if len(tabs) != len(getdpCommands) {
-		t.Fatalf("registered %d commands, want %d", len(tabs), len(getdpCommands))
+	byID := h.createdCommandsByID()
+	if len(byID) != len(getdpCommands) {
+		t.Fatalf("registered %d commands, want %d", len(byID), len(getdpCommands))
 	}
+	wantRibbons := []types.RibbonKey{types.PartRibbon, types.AssemblyRibbon}
 	for id, spot := range getdpRibbonSpots {
-		want := ""
-		if spot.panel != "" {
-			want = RibbonTab
+		cmd := byID[id]
+		if cmd.EnvironmentID != ParallelEnvironmentID {
+			t.Errorf("command %q environmentId = %q, want %q", id, cmd.EnvironmentID, ParallelEnvironmentID)
 		}
-		if tabs[id] != want {
-			t.Errorf("command %q tab = %q, want %q", id, tabs[id], want)
+		if !reflect.DeepEqual(cmd.Ribbons, wantRibbons) {
+			t.Errorf("command %q ribbons = %v, want %v", id, cmd.Ribbons, wantRibbons)
+		}
+		if spot.panel == "" {
+			if cmd.Tab != "" || cmd.Placement != types.PlacementPopupItem {
+				t.Errorf("popup command %q tab=%q placement=%v", id, cmd.Tab, cmd.Placement)
+			}
+			continue
+		}
+		if cmd.Tab != RibbonTab || cmd.Ribbon != types.PartRibbon || cmd.Placement != types.PlacementRibbon {
+			t.Errorf("placed command %q tab=%q ribbon=%q placement=%v", id, cmd.Tab, cmd.Ribbon, cmd.Placement)
 		}
 	}
 }
 
-// TestBCFlyoutCoversEveryConstraintKind keeps the BC flyout in lockstep with the
-// shipped constraint vocabulary.
 func TestBCFlyoutCoversEveryConstraintKind(t *testing.T) {
 	items := getdpRibbonSpots[AddBCCommandID].items
 	if len(items) != 5 {
-		t.Fatalf("BC flyout lists %d kinds, want the 5 shipped kinds", len(items))
+		t.Fatalf("BC flyout lists %d kinds, want 5", len(items))
 	}
 	for _, item := range items {
 		if !strings.HasPrefix(item, "GetDP.AddBC.") {
 			t.Errorf("BC flyout item %q is not an AddBC variant", item)
 		}
 	}
+}
+
+func TestDemosFlyoutConsolidatesTutorialsAndPreservesIDs(t *testing.T) {
+	spot := getdpRibbonSpots[DemosCommandID]
+	wantItems := []string{DemoBusbarCommandID, DemoHeatSinkCommandID, DemoCapacitorCommandID}
+	if spot.panel != "Demos" || spot.kind != types.PopupControl || spot.style != types.LargeIconButton {
+		t.Fatalf("Demos spot = %+v, want LargeIconButton PopupControl on Demos panel", spot)
+	}
+	if !reflect.DeepEqual(spot.items, wantItems) {
+		t.Errorf("Demos items = %v, want %v", spot.items, wantItems)
+	}
+	h := &recordingHost{}
+	e := NewEngine(h)
+	e.Notify(commandStartedEvent(DemosCommandID))
+	waitFor(t, func() bool { return strings.Contains(h.lastStatus(), "Demos:") })
+}
+
+func TestParallelEnvironmentSpecAndExitCommand(t *testing.T) {
+	h := &recordingHost{}
+	e := NewEngine(h)
+	if err := e.RegisterParallelEnvironment(); err != nil {
+		t.Fatalf("RegisterParallelEnvironment: %v", err)
+	}
+	if len(h.registeredEnvs) != 1 {
+		t.Fatalf("registered %d environments, want 1", len(h.registeredEnvs))
+	}
+	env := h.registeredEnvs[0]
+	wantRibbons := []types.RibbonKey{types.PartRibbon, types.AssemblyRibbon}
+	if env.ID != ParallelEnvironmentID || env.DisplayName != "EM & Thermal (GetDP)" {
+		t.Errorf("env identity = %+v", env)
+	}
+	if !reflect.DeepEqual(env.Ribbons, wantRibbons) {
+		t.Errorf("env ribbons = %v, want %v", env.Ribbons, wantRibbons)
+	}
+	if env.Layout == nil || env.Layout.LeftBrowserPaneID != StudyBrowserPaneID ||
+		!reflect.DeepEqual(env.Layout.BottomWindowIDs, []string{MonitorWindowID}) {
+		t.Errorf("env layout = %+v", env.Layout)
+	}
+	finishSpot := getdpRibbonSpots[FinishGetDPCommandID]
+	if finishSpot.panel != "Exit" || finishSpot.style != types.LargeIconButton {
+		t.Errorf("FinishGetDP spot = %+v, want LargeIconButton on Exit panel", finishSpot)
+	}
+	e.Notify(commandStartedEvent(FinishGetDPCommandID))
+	waitFor(t, func() bool { return h.saw(wire.MethodUIExitParallelEnvironment) })
 }

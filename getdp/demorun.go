@@ -36,6 +36,7 @@ func (e *Engine) buildDemo(id string) {
 		e.reportStatus("GetDP demo failed: " + err.Error())
 		return
 	}
+	e.markStudyDirty(e.activeStudyID())
 	e.refreshTree()
 	e.reportStatus(fmt.Sprintf("GetDP: %q ready — Run Study to mesh and solve.", name))
 }

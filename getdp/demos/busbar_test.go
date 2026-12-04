@@ -143,3 +143,73 @@ func TestBuildBusbarStudyBindsElectrodesToEndFaces(t *testing.T) {
 		t.Errorf("ground faces = %v, want the outlet cap key", gnd.Faces)
 	}
 }
+
+// failingAuthor is a named fake Author that injects an error on a configurable call step.
+type failingAuthor struct {
+	recordingAuthor
+	failStep int
+	step     int
+}
+
+func (f *failingAuthor) tick() error {
+	f.step++
+	if f.step == f.failStep {
+		return fmt.Errorf("injected author failure at step %d", f.step)
+	}
+	return nil
+}
+
+func (f *failingAuthor) Parameter(name, expr string) error {
+	if err := f.tick(); err != nil {
+		return err
+	}
+	return f.recordingAuthor.Parameter(name, expr)
+}
+
+func (f *failingAuthor) Sketch(plane string) (int, error) {
+	if err := f.tick(); err != nil {
+		return 0, err
+	}
+	return f.recordingAuthor.Sketch(plane)
+}
+
+func (f *failingAuthor) CornerRectangle(sketch int, x, y, w, h string) error {
+	if err := f.tick(); err != nil {
+		return err
+	}
+	return f.recordingAuthor.CornerRectangle(sketch, x, y, w, h)
+}
+
+func (f *failingAuthor) Extrude(sketch int, distance, operation string) (string, error) {
+	if err := f.tick(); err != nil {
+		return "", err
+	}
+	return f.recordingAuthor.Extrude(sketch, distance, operation)
+}
+
+func (f *failingAuthor) PatternX(feature string, count int, countExpr string, stepXcm float64) error {
+	if err := f.tick(); err != nil {
+		return err
+	}
+	return f.recordingAuthor.PatternX(feature, count, countExpr, stepXcm)
+}
+
+func (f *failingAuthor) FaceKeyAt(point [3]float64) (string, error) {
+	if err := f.tick(); err != nil {
+		return "", err
+	}
+	return f.recordingAuthor.FaceKeyAt(point)
+}
+
+func TestDemosPropagateAuthorErrors(t *testing.T) {
+	builders := []func(Author) (Study, error){BuildBusbar, BuildCapacitor, BuildHeatSink}
+	for _, build := range builders {
+		for step := 1; step <= 14; step++ {
+			f := &failingAuthor{failStep: step}
+			_, err := build(f)
+			if f.step >= step && err == nil {
+				t.Errorf("builder swallowed error at step %d", step)
+			}
+		}
+	}
+}

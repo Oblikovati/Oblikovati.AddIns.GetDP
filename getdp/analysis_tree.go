@@ -6,90 +6,221 @@ import (
 	"fmt"
 	"strings"
 
+	"oblikovati.org/api/types"
 	"oblikovati.org/api/wire"
 	"oblikovati.org/getdp/getdp/femmodel"
 )
 
-// StudyBrowserPaneID is the add-in's browser pane holding the study tree.
+// StudyBrowserPaneID is GetDP's left browser pane holding the study tree.
 const StudyBrowserPaneID = "com.oblikovati.getdp.tree"
 
-// ShowStudyTree (re)declares the study browser pane from the current aggregate — the
-// model surface of the UI (spec §4.2): every study with its Physics / Regions /
-// Boundary Conditions / Mesh / Solver nodes. It snapshots the model under lock, then
-// makes the host call OUTSIDE the lock.
+// ShowStudyTree declares or replaces the GetDP Study browser pane from the aggregate
+// and live study run states, outside the model lock.
+//
+//	err := eng.ShowStudyTree()
 func (e *Engine) ShowStudyTree() error {
 	e.mu.Lock()
-	nodes := studyNodes(e.analysis)
+	states := copyStudyStates(e.studyStates)
+	nodes := studyNodesWithState(e.analysis, states)
 	e.mu.Unlock()
 	_, err := e.api.Browser().SetPane(wire.BrowserPaneSpec{
-		ID: StudyBrowserPaneID, Title: "GetDP Studies", Nodes: nodes,
+		ID: StudyBrowserPaneID, Title: "GetDP Study", Nodes: nodes,
 	})
 	return err
 }
 
-// refreshTree redraws the tree after a model mutation (best-effort: a redraw failure
-// must not mask the mutation's own outcome).
+func copyStudyStates(src map[string]studyRunState) map[string]studyRunState {
+	out := make(map[string]studyRunState, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+// refreshTree redraws the tree after a model or run-state mutation.
 func (e *Engine) refreshTree() { _ = e.ShowStudyTree() }
 
-// studyNodes projects the aggregate into the tree — pure and directly testable.
-//
-//	nodes := studyNodes(femmodel.NewAnalysis())
-//	// nodes[0].ID == "studies"
+// studyNodes projects the aggregate into browser nodes with default unsolved states.
 func studyNodes(a *femmodel.Analysis) []wire.BrowserNodeSpec {
+	return studyNodesWithState(a, nil)
+}
+
+// studyNodesWithState projects the aggregate and per-study run states into the tree.
+func studyNodesWithState(a *femmodel.Analysis, states map[string]studyRunState) []wire.BrowserNodeSpec {
 	kids := make([]wire.BrowserNodeSpec, 0, len(a.Studies()))
 	for _, s := range a.Studies() {
-		kids = append(kids, studyNode(s, s == a.Active()))
+		kids = append(kids, studyNode(s, s == a.Active(), states[s.ID()]))
 	}
 	return []wire.BrowserNodeSpec{{
-		ID: "studies", Label: "Studies", IconSVG: iconSVG("newstudy"), Expanded: true,
-		Menu:     []wire.BrowserMenuItem{{ID: "newstudy", Label: "New Study…"}},
-		Children: kids,
+		ID:        "studies",
+		Label:     "Studies",
+		IconSVG:   iconSVG("cmd-getdp-newstudy-32"),
+		BadgeText: fmt.Sprintf("%d", len(kids)),
+		Expanded:  true,
+		Menu:      []wire.BrowserMenuItem{{ID: "newstudy", Label: "New Study…"}},
+		Children:  kids,
 	}}
 }
 
-// studyNode renders one study with its section nodes; the active study is suffixed.
-func studyNode(s *femmodel.Study, active bool) wire.BrowserNodeSpec {
+// studyNode renders one study with its status badge, visibility flag, and child sections.
+func studyNode(s *femmodel.Study, active bool, st studyRunState) wire.BrowserNodeSpec {
 	label := s.Name()
 	if active {
 		label += "  [active]"
 	}
+	status, badge := classifyStudyStatus(s, st)
+	vis := active
 	return wire.BrowserNodeSpec{
-		ID: "study:" + s.ID(), Label: label, IconSVG: physicsIcon(s.Solver.Physics), Expanded: active,
-		Menu: studyMenu(),
-		Children: []wire.BrowserNodeSpec{
-			{ID: "physics:" + s.ID(), Label: "Physics: " + string(s.Solver.Physics),
-				IconSVG: iconSVG("studysettings"), Menu: editMenu()},
-			regionsNode(s),
-			constraintsNode(s),
-			{ID: "mesh:" + s.ID(), Label: meshLabel(s.Mesh), IconSVG: iconSVG("meshsettings"), Menu: editMenu()},
-			{ID: "solver:" + s.ID(), Label: "Solver", IconSVG: iconSVG("solversettings"), Menu: editMenu()},
-		},
+		ID:        "study:" + s.ID(),
+		Label:     label,
+		IconSVG:   physicsIcon(s.Solver.Physics),
+		Status:    status,
+		BadgeText: badge,
+		Visible:   &vis,
+		Selected:  active,
+		Expanded:  active,
+		Menu:      studyMenu(),
+		Children:  studySectionNodes(s, st),
 	}
 }
 
-// regionsNode lists the study's body regions, plus the surrounding air region for the EM
-// physics that solve fields in the space around the part (so the air domain is a first-class,
-// editable tree entry, not implicit).
+// studySectionNodes builds the five child sections of one study node.
+func studySectionNodes(s *femmodel.Study, st studyRunState) []wire.BrowserNodeSpec {
+	return []wire.BrowserNodeSpec{
+		physicsNode(s),
+		regionsNode(s),
+		constraintsNode(s),
+		meshNode(s, st),
+		solverNode(s, st),
+	}
+}
+
+// classifyStudyStatus maps a study's prerequisites and solve state onto BrowserNodeStatus + BadgeText.
+func classifyStudyStatus(s *femmodel.Study, st studyRunState) (types.BrowserNodeStatus, string) {
+	if st.running {
+		return types.BrowserStatusActive, "Running"
+	}
+	if !studyPrerequisitesMet(s) {
+		return types.BrowserStatusWarning, "Incomplete"
+	}
+	if st.solved {
+		return types.BrowserStatusValid, "Solved"
+	}
+	return types.BrowserStatusStale, "Dirty"
+}
+
+// studyPrerequisitesMet reports whether a study has bound excitations/BCs ready to solve.
+func studyPrerequisitesMet(s *femmodel.Study) bool {
+	if s.Solver.Physics == femmodel.PhysicsMagnetostatics {
+		return len(s.Coils()) > 0
+	}
+	if len(s.Constraints()) == 0 {
+		return false
+	}
+	for _, c := range s.Constraints() {
+		if len(c.Faces) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func physicsNode(s *femmodel.Study) wire.BrowserNodeSpec {
+	return wire.BrowserNodeSpec{
+		ID:        "physics:" + s.ID(),
+		Label:     "Physics: " + string(s.Solver.Physics),
+		IconSVG:   iconSVG("cmd-getdp-settings-16"),
+		Status:    types.BrowserStatusValid,
+		BadgeText: string(s.Solver.Physics),
+		Menu:      editMenu(),
+	}
+}
+
+func meshNode(s *femmodel.Study, st studyRunState) wire.BrowserNodeSpec {
+	status, badge := types.BrowserStatusStale, "Dirty"
+	if st.elements > 0 {
+		status, badge = types.BrowserStatusValid, fmt.Sprintf("%d el", st.elements)
+	}
+	return wire.BrowserNodeSpec{
+		ID:        "mesh:" + s.ID(),
+		Label:     meshLabel(s.Mesh),
+		IconSVG:   iconSVG("cmd-getdp-settings-16"),
+		Status:    status,
+		BadgeText: badge,
+		Menu:      editMenu(),
+	}
+}
+
+func solverNode(s *femmodel.Study, st studyRunState) wire.BrowserNodeSpec {
+	status, badge := types.BrowserStatusStale, "Dirty"
+	if st.running {
+		status, badge = types.BrowserStatusActive, "Running"
+	} else if st.solved {
+		status, badge = types.BrowserStatusValid, "Solved"
+	}
+	return wire.BrowserNodeSpec{
+		ID:        "solver:" + s.ID(),
+		Label:     "Solver",
+		IconSVG:   iconSVG("cmd-getdp-settings-16"),
+		Status:    status,
+		BadgeText: badge,
+		Menu:      editMenu(),
+	}
+}
+
+// regionsNode lists body regions plus the surrounding air domain for open-boundary EM studies.
 func regionsNode(s *femmodel.Study) wire.BrowserNodeSpec {
-	glyph := iconSVG("regions")
 	kids := make([]wire.BrowserNodeSpec, 0, len(s.Regions())+1)
 	for _, r := range s.Regions() {
-		kids = append(kids, wire.BrowserNodeSpec{
-			ID: "region:" + r.ID, Label: fmt.Sprintf("%s (%s)", r.Name, r.Material.Name),
-			IconSVG: iconSVG("materials"), Menu: editMenu(),
-		})
+		kids = append(kids, regionChildNode(r))
 	}
 	if femmodel.NeedsAir(s.Solver.Physics) {
-		kids = append(kids, wire.BrowserNodeSpec{
-			ID: "air:" + s.ID(), Label: airLabel(s.Solver.Air),
-			IconSVG: iconSVG("airregion"), Menu: editMenu(),
-		})
+		kids = append(kids, airChildNode(s))
 	}
-	return wire.BrowserNodeSpec{ID: "regions:" + s.ID(), Label: "Regions", IconSVG: glyph,
-		Expanded: true, Children: kids}
+	return wire.BrowserNodeSpec{
+		ID:        "regions:" + s.ID(),
+		Label:     "Regions",
+		IconSVG:   iconSVG("cmd-getdp-regions-32"),
+		Status:    types.BrowserStatusValid,
+		BadgeText: fmt.Sprintf("%d", len(kids)),
+		Expanded:  true,
+		Children:  kids,
+	}
 }
 
-// airLabel summarizes the air region for its tree row.
+func regionChildNode(r femmodel.RegionObject) wire.BrowserNodeSpec {
+	vis := true
+	return wire.BrowserNodeSpec{
+		ID:            "region:" + r.ID,
+		Label:         fmt.Sprintf("%s (%s)", r.Name, r.Material.Name),
+		IconSVG:       iconSVG("cmd-getdp-materials-16"),
+		Status:        types.BrowserStatusValid,
+		BadgeText:     r.Material.Name,
+		Visible:       &vis,
+		HighlightRefs: encodedBodyHighlightRefs(r.Bodies),
+		Menu:          editMenu(),
+	}
+}
+
+func airChildNode(s *femmodel.Study) wire.BrowserNodeSpec {
+	air := s.Solver.Air
+	vis := air.Mode != femmodel.AirNone
+	status := types.BrowserStatusValid
+	if air.Mode == femmodel.AirNone || (air.Mode == femmodel.AirManualBodies && len(air.Bodies) == 0) {
+		status = types.BrowserStatusWarning
+	}
+	return wire.BrowserNodeSpec{
+		ID:            "air:" + s.ID(),
+		Label:         airLabel(air),
+		IconSVG:       iconSVG("cmd-getdp-airbox-16"),
+		Status:        status,
+		BadgeText:     airBadge(air),
+		Visible:       &vis,
+		HighlightRefs: encodedBodyHighlightRefs(air.Bodies),
+		Menu:          editMenu(),
+	}
+}
+
 func airLabel(air femmodel.AirRegion) string {
 	switch air.Mode {
 	case femmodel.AirAutomaticBox:
@@ -104,39 +235,115 @@ func airLabel(air femmodel.AirRegion) string {
 	}
 }
 
-// constraintsNode lists the study's boundary conditions, flagging an empty set — a
-// study without constraints cannot solve, so the tree shows the prerequisite.
+func airBadge(air femmodel.AirRegion) string {
+	switch air.Mode {
+	case femmodel.AirAutomaticBox:
+		if air.Truncation == femmodel.TruncationInfiniteShell {
+			return "∞-shell"
+		}
+		return fmt.Sprintf("%g×", air.PaddingFactor)
+	case femmodel.AirManualBodies:
+		return fmt.Sprintf("%d body", len(air.Bodies))
+	default:
+		return "Off"
+	}
+}
+
+// constraintsNode lists the study's BCs with Warning/Valid status, unit badges, and face highlights.
 func constraintsNode(s *femmodel.Study) wire.BrowserNodeSpec {
 	label := "Boundary Conditions"
+	status := types.BrowserStatusValid
 	if len(s.Constraints()) == 0 {
 		label += "  [!]"
+		status = types.BrowserStatusWarning
 	}
 	kids := make([]wire.BrowserNodeSpec, 0, len(s.Constraints()))
 	for _, c := range s.Constraints() {
-		kids = append(kids, wire.BrowserNodeSpec{
-			ID: "bc:" + c.ID, Label: constraintLabel(c), IconSVG: constraintIcon(c.Kind),
-			Menu: append(editMenu(), wire.BrowserMenuItem{ID: "delete", Label: "Delete"}),
-		})
+		child := constraintChildNode(c)
+		if child.Status == types.BrowserStatusWarning {
+			status = types.BrowserStatusWarning
+		}
+		kids = append(kids, child)
 	}
-	return wire.BrowserNodeSpec{ID: "bcs:" + s.ID(), Label: label,
-		IconSVG: iconSVG("boundarycondition"), Expanded: true, Children: kids}
+	return wire.BrowserNodeSpec{
+		ID:        "bcs:" + s.ID(),
+		Label:     label,
+		IconSVG:   iconSVG("cmd-getdp-bc-32"),
+		Status:    status,
+		BadgeText: fmt.Sprintf("%d", len(kids)),
+		Expanded:  true,
+		Children:  kids,
+	}
 }
 
-// constraintLabel summarizes one BC for its tree row, faces included so an unbound BC
-// is visible at a glance.
-func constraintLabel(c femmodel.ConstraintObject) string {
-	suffix := fmt.Sprintf(" — %d face(s)", len(c.Faces))
+func constraintChildNode(c femmodel.ConstraintObject) wire.BrowserNodeSpec {
+	vis := true
+	status := types.BrowserStatusValid
 	if len(c.Faces) == 0 {
-		suffix = "  [!] no faces"
+		status = types.BrowserStatusWarning
 	}
-	return c.Name + suffix
+	return wire.BrowserNodeSpec{
+		ID:            "bc:" + c.ID,
+		Label:         constraintLabel(c),
+		IconSVG:       constraintIcon(c.Kind),
+		Status:        status,
+		BadgeText:     constraintBadge(c),
+		Visible:       &vis,
+		HighlightRefs: encodedFaceHighlightRefs(c.Faces),
+		Menu:          append(editMenu(), wire.BrowserMenuItem{ID: "delete", Label: "Delete"}),
+	}
 }
 
-// meshLabel summarizes the mesh settings for the tree row.
+func constraintLabel(c femmodel.ConstraintObject) string {
+	if len(c.Faces) == 0 {
+		return c.Name + "  [!] no faces"
+	}
+	return fmt.Sprintf("%s — %d face(s)", c.Name, len(c.Faces))
+}
+
+func constraintBadge(c femmodel.ConstraintObject) string {
+	switch c.Kind {
+	case femmodel.KindVoltage:
+		return fmt.Sprintf("%g V", c.Value)
+	case femmodel.KindCurrent:
+		return fmt.Sprintf("%g A", c.Value)
+	case femmodel.KindTemperature:
+		return fmt.Sprintf("%g K", c.Value)
+	case femmodel.KindHeatFlux:
+		return fmt.Sprintf("%g W/m²", c.Value)
+	case femmodel.KindConvection:
+		return fmt.Sprintf("%g W/m²·K", c.H)
+	default:
+		return ""
+	}
+}
+
+func encodedFaceHighlightRefs(keys []string) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	refs := make([]string, len(keys))
+	for i, k := range keys {
+		refs[i] = encodeFaceRef(k)
+	}
+	return refs
+}
+
+func encodedBodyHighlightRefs(bodies []int) []string {
+	if len(bodies) == 0 {
+		return nil
+	}
+	refs := make([]string, len(bodies))
+	for i, idx := range bodies {
+		refs[i] = encodeBodyRef(fmt.Sprintf("body%d", idx))
+	}
+	return refs
+}
+
 func meshLabel(m femmodel.MeshObject) string {
 	size := "auto"
 	if m.SizeModelUnits > 0 {
-		size = fmt.Sprintf("%g", m.SizeModelUnits)
+		size = fmt.Sprintf("%g mm", m.SizeModelUnits)
 	}
 	order := "1st order"
 	if m.SecondOrder {
@@ -145,24 +352,21 @@ func meshLabel(m femmodel.MeshObject) string {
 	return fmt.Sprintf("Mesh: %s, %s", size, order)
 }
 
-// physicsIcon / constraintIcon map model kinds onto bundled glyph keys.
 func physicsIcon(p femmodel.PhysicsKind) string {
 	switch p {
-	case femmodel.PhysicsElectrokinetics:
-		return iconSVG("elekin")
-	case femmodel.PhysicsThermalTransient:
-		return iconSVG("thermaltransient")
+	case femmodel.PhysicsThermalSteady, femmodel.PhysicsThermalTransient:
+		return iconSVG("cmd-getdp-thermal-16")
 	default:
-		return iconSVG("thermal")
+		return iconSVG("cmd-getdp-elekin-16")
 	}
 }
 
 func constraintIcon(k femmodel.ConstraintKind) string {
 	switch k {
 	case femmodel.KindVoltage, femmodel.KindCurrent:
-		return iconSVG("elekin")
+		return iconSVG("cmd-getdp-elekin-16")
 	default:
-		return iconSVG("thermal")
+		return iconSVG("cmd-getdp-thermal-16")
 	}
 }
 
@@ -179,11 +383,10 @@ func editMenu() []wire.BrowserMenuItem {
 	return []wire.BrowserMenuItem{{ID: "edit", Label: "Edit…"}}
 }
 
-// handleStudyNode routes a tree gesture: context-menu actions and double-click edits.
-// It runs OFF the session goroutine (panels/tree/status are host calls).
+// handleStudyNode routes context-menu actions and double-click gestures on tree nodes.
 func (e *Engine) handleStudyNode(node, gesture, menuItem string) {
 	action := menuItem
-	if gesture == "doubleclick" || gesture == "open" {
+	if gesture == "double" || gesture == "doubleclick" || gesture == "open" {
 		action = "edit"
 	}
 	switch action {
@@ -198,12 +401,25 @@ func (e *Engine) handleStudyNode(node, gesture, menuItem string) {
 	}
 }
 
-// mutateStudyFromNode applies a study-level tree action and redraws.
+// mutateStudyFromNode applies a study-level tree action or BC delete and redraws.
 func (e *Engine) mutateStudyFromNode(node, action string) {
+	if action == "delete" && strings.HasPrefix(node, "bc:") {
+		e.deleteConstraintFromNode(strings.TrimPrefix(node, "bc:"))
+		return
+	}
 	id, ok := strings.CutPrefix(node, "study:")
 	if !ok {
 		return
 	}
+	err := e.applyStudyMutation(id, action)
+	if err != nil {
+		e.reportStatus("GetDP: " + err.Error())
+		return
+	}
+	e.refreshTree()
+}
+
+func (e *Engine) applyStudyMutation(id, action string) error {
 	var err error
 	e.withAnalysis(func(a *femmodel.Analysis) {
 		switch action {
@@ -215,14 +431,29 @@ func (e *Engine) mutateStudyFromNode(node, action string) {
 			err = a.RemoveStudy(id)
 		}
 	})
+	return err
+}
+
+func (e *Engine) deleteConstraintFromNode(constraintID string) {
+	studyID, _, _ := strings.Cut(constraintID, "/")
+	var err error
+	e.withAnalysis(func(a *femmodel.Analysis) {
+		if s, findErr := a.StudyByID(studyID); findErr == nil {
+			err = s.RemoveConstraint(constraintID)
+		} else {
+			err = findErr
+		}
+	})
 	if err != nil {
 		e.reportStatus("GetDP: " + err.Error())
 		return
 	}
+	e.markStudyDirty(studyID)
 	e.refreshTree()
+	e.refreshGlyphs()
 }
 
-// openEditorForNode opens the task panel matching a tree node's Edit gesture.
+// openEditorForNode routes global settings to ShowModal and spatial scoping to TaskPanels.
 func (e *Engine) openEditorForNode(node string) {
 	kind, id, ok := strings.Cut(node, ":")
 	if !ok {
@@ -230,11 +461,11 @@ func (e *Engine) openEditorForNode(node string) {
 	}
 	switch kind {
 	case "physics", "study":
-		e.openStudyPanel(id)
+		e.openStudySettingsModal(id)
 	case "mesh":
-		e.openMeshPanel(id)
+		e.openMeshSettingsModal(id)
 	case "solver":
-		e.openSolverPanel(id)
+		e.openSolverSettingsModal(id)
 	case "region":
 		e.openRegionPanel(id)
 	case "air":
