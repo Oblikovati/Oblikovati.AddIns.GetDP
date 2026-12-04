@@ -3,9 +3,7 @@
 // Package getdp is the host-facing core of the GetDP multiphysics add-in: it turns
 // host bodies into finite-element studies (surface mesh → volume mesh with physical
 // groups → GetDP .pro problem definition → solve → field/table render) using only
-// the Apache-2.0 oblikovati.org/api client. The cgo c-shared shell (../export.go)
-// owns the C ABI; this package owns the simulation pipeline and stays cgo-free so
-// it unit-tests on every platform.
+// the Apache-2.0 oblikovati.org/api client.
 package getdp
 
 import (
@@ -19,11 +17,16 @@ import (
 	"oblikovati.org/getdp/getdp/femmodel"
 )
 
-// HostCaller is the transport the engine talks to the host through — exactly the
-// api/client Caller contract, supplied by the cgo shell at Activate (or a fake in
-// tests). Keeping it an interface here keeps this package cgo-free and testable.
+// HostCaller is the transport the engine talks to the host through — matching the
+// api/client Caller contract, supplied by the cgo shell at Activate or a fake in tests.
 type HostCaller interface {
 	Call(method string, req []byte) ([]byte, error)
+}
+
+type studyRunState struct {
+	running  bool
+	solved   bool
+	elements int
 }
 
 // Engine runs GetDP simulation studies against a live host.
@@ -31,29 +34,37 @@ type Engine struct {
 	host HostCaller
 	api  *client.Client
 
-	mu           sync.Mutex         // guards everything below
-	analysis     *femmodel.Analysis // tree-owned source of truth (studies/regions/constraints)
-	panel        *openPanel         // the open task-panel draft, nil when closed
-	selectedNode string             // last-clicked study-tree node (Set Active target)
-	running      bool               // a study is in flight (coalesces overlapping triggers)
-	cancelRun    context.CancelFunc // cancels the in-flight solve (Stop command)
+	mu           sync.Mutex
+	analysis     *femmodel.Analysis
+	panel        *openPanel
+	modal        *settingsDraft
+	studyStates  map[string]studyRunState
+	residuals    residualSeries
+	selectedNode string
+	running      bool
+	cancelRun    context.CancelFunc
 
-	// runStudy is the study pipeline entry runAndReport drives — a field so tests can
-	// inject failing/panicking pipelines without a live solver (see engine_test.go).
 	runStudy func(ctx context.Context) (*StudyResult, error)
 }
 
 // NewEngine binds the engine to the host transport with a default study model.
+//
+//	eng := getdp.NewEngine(caller)
 func NewEngine(host HostCaller) *Engine {
-	e := &Engine{host: host, api: client.New(host), analysis: femmodel.NewAnalysis()}
+	e := &Engine{
+		host:        host,
+		api:         client.New(host),
+		analysis:    femmodel.NewAnalysis(),
+		studyStates: make(map[string]studyRunState),
+	}
 	e.runStudy = e.RunStudyOnHost
 	return e
 }
 
-// Notify receives host event bytes. Handlers that make host calls run on SEPARATE
-// goroutines — never inline, because Notify is invoked on the host's session goroutine
-// and a host call from there blocks until the frame loop drains the dispatcher (which
-// cannot happen while we're inside it), deadlocking every host call.
+// Notify receives host push-event JSON payloads. Handlers that make host calls spawn
+// separate goroutines so the host's session goroutine never blocks.
+//
+//	eng.Notify(eventPayload)
 func (e *Engine) Notify(ev []byte) {
 	var hdr struct {
 		Type string `json:"type"`
@@ -61,35 +72,56 @@ func (e *Engine) Notify(ev []byte) {
 	if json.Unmarshal(ev, &hdr) != nil {
 		return
 	}
+	if e.dispatchDialogEvent(hdr.Type, ev) {
+		return
+	}
 	switch hdr.Type {
 	case wire.EventCommandStarted:
 		e.onCommandStarted(ev)
+	case wire.EventBrowserNode:
+		e.onBrowserNode(ev)
+	}
+}
+
+// dispatchDialogEvent routes panel, task-panel, and modal push events, returning true when matched.
+func (e *Engine) dispatchDialogEvent(kind string, ev []byte) bool {
+	switch kind {
 	case wire.EventPanelValueChanged:
 		e.onPanelValueChanged(ev)
 	case wire.EventPanelReferencesChanged:
 		e.onPanelReferencesChanged(ev)
 	case wire.EventTaskPanelClosed:
 		e.onTaskPanelClosed(ev)
-	case wire.EventBrowserNode:
-		e.onBrowserNode(ev)
+	case wire.EventTaskPanelApplied:
+		e.onTaskPanelApplied(ev)
+	case wire.EventModalDialogClosed:
+		e.onModalDialogClosed(ev)
+	case wire.EventModalDialogAction:
+		e.onModalDialogAction(ev)
+	default:
+		return false
 	}
+	return true
 }
 
-// onPanelValueChanged applies a task-panel edit to the open draft. Editing the draft
-// makes no host call — safe to run inline on the session goroutine.
+// onPanelValueChanged routes a control edit to either the open modal or open task panel.
 func (e *Engine) onPanelValueChanged(ev []byte) {
 	var p struct {
 		WindowId  string `json:"windowId"`
 		ControlId string `json:"controlId"`
 		Value     string `json:"value"`
 	}
-	if json.Unmarshal(ev, &p) == nil {
-		e.applyPanelEdit(p.WindowId, p.ControlId, p.Value)
+	if json.Unmarshal(ev, &p) != nil {
+		return
 	}
+	if p.WindowId == settingsModalID {
+		e.applyModalEdit(p.ControlId, p.Value)
+		return
+	}
+	e.applyPanelEdit(p.WindowId, p.ControlId, p.Value)
 }
 
-// onPanelReferencesChanged applies a referenceList change (the BC editor's face picks)
-// to the open draft — inline, no host call.
+// onPanelReferencesChanged routes a referenceList edit into the open spatial task panel.
 func (e *Engine) onPanelReferencesChanged(ev []byte) {
 	var p wire.PanelReferencesChangedEvent
 	if json.Unmarshal(ev, &p) == nil {
@@ -97,41 +129,39 @@ func (e *Engine) onPanelReferencesChanged(ev []byte) {
 	}
 }
 
-// onTaskPanelClosed commits or discards the open draft. Committing refreshes the tree
-// (a host call), so it runs on its own goroutine.
+// onTaskPanelClosed commits or discards the open spatial task panel draft.
 func (e *Engine) onTaskPanelClosed(ev []byte) {
 	var p wire.TaskPanelClosedEvent
-	if json.Unmarshal(ev, &p) != nil {
-		return
+	if json.Unmarshal(ev, &p) == nil {
+		go e.closePanel(p.ID, p.Accepted)
 	}
-	go e.closePanel(p.ID, p.Accepted)
 }
 
-// onBrowserNode routes a gesture on our study tree pane (ignoring events for other
-// panes). Tree gestures open panels / run studies — host calls — so they run off the
-// session goroutine.
-func (e *Engine) onBrowserNode(ev []byte) {
-	var b struct {
-		Pane     string `json:"pane"`
-		Node     string `json:"node"`
-		Gesture  string `json:"gesture"`
-		MenuItem string `json:"menuItem"`
+// onTaskPanelApplied commits the current BC draft and resets the picker for the next BC.
+func (e *Engine) onTaskPanelApplied(ev []byte) {
+	var p wire.TaskPanelAppliedEvent
+	if json.Unmarshal(ev, &p) == nil {
+		go e.applyAndContinuePanel(p.ID)
 	}
+}
+
+// onBrowserNode routes gestures on GetDP's browser pane.
+func (e *Engine) onBrowserNode(ev []byte) {
+	var b wire.BrowserNodeEvent
 	if json.Unmarshal(ev, &b) == nil && b.Pane == StudyBrowserPaneID {
 		e.rememberSelection(b.Node)
 		go e.handleStudyNode(b.Node, b.Gesture, b.MenuItem)
 	}
 }
 
-// rememberSelection records the last-clicked tree node (the Set Active target).
+// rememberSelection records the last-clicked tree node.
 func (e *Engine) rememberSelection(node string) {
 	e.mu.Lock()
 	e.selectedNode = node
 	e.mu.Unlock()
 }
 
-// launchStudy starts one study goroutine, coalescing overlapping triggers, and reports the
-// outcome to the host status bar so a failed solve is visible rather than silently empty.
+// launchStudy starts one study goroutine, coalescing overlapping triggers.
 func (e *Engine) launchStudy() {
 	e.mu.Lock()
 	if e.running {
@@ -139,10 +169,13 @@ func (e *Engine) launchStudy() {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	studyID := e.analysis.Active().ID()
 	e.running, e.cancelRun = true, cancel
+	st := e.studyStates[studyID]
+	st.running = true
+	e.studyStates[studyID] = st
 	e.mu.Unlock()
-
-	go e.runAndReport(ctx)
+	go e.runAndReport(ctx, studyID)
 }
 
 // stopStudy cancels the in-flight solve, if any.
@@ -155,32 +188,66 @@ func (e *Engine) stopStudy() {
 	}
 }
 
-// runAndReport runs one study and reports its outcome, recovering from any panic in the
-// pipeline so a bug cannot take down the in-process host — the failure is surfaced on the
-// status bar instead.
-func (e *Engine) runAndReport(ctx context.Context) {
-	defer func() {
-		e.mu.Lock()
-		e.running, e.cancelRun = false, nil
-		e.mu.Unlock()
-		if r := recover(); r != nil {
-			e.reportStatus(fmt.Sprintf("GetDP study crashed: %v", r))
-		}
-	}()
+// runAndReport runs one study, updates browser status, and reports its outcome.
+func (e *Engine) runAndReport(ctx context.Context, studyID string) {
+	defer e.finishStudyRun(studyID)
+	e.refreshTree()
 	res, err := e.runStudy(ctx)
 	if err != nil {
+		e.markStudyDirty(studyID)
+		e.refreshTree()
 		e.reportStatus("GetDP study failed: " + err.Error())
 		return
 	}
+	e.markStudySolved(studyID, res.Elements)
+	e.refreshTree()
 	e.reportStatus(res.Summary())
 }
 
-// reportStatus surfaces a study's outcome on the host status bar (best-effort: a status
-// failure must not mask the study result).
+// finishStudyRun surfaces any unexpected panic on the status bar before clearing running state.
+func (e *Engine) finishStudyRun(studyID string) {
+	if r := recover(); r != nil {
+		e.markStudyDirty(studyID)
+		e.refreshTree()
+		e.reportStatus(fmt.Sprintf("GetDP study crashed: %v", r))
+	}
+	e.mu.Lock()
+	e.running, e.cancelRun = false, nil
+	st := e.studyStates[studyID]
+	st.running = false
+	e.studyStates[studyID] = st
+	e.mu.Unlock()
+}
+
+// markStudyDirty marks a study's solved results stale after an edit.
+func (e *Engine) markStudyDirty(studyID string) {
+	e.mu.Lock()
+	st := e.studyStates[studyID]
+	st.running, st.solved = false, false
+	e.studyStates[studyID] = st
+	e.mu.Unlock()
+}
+
+// markStudyMeshed records a completed mesh element count on the study state.
+func (e *Engine) markStudyMeshed(studyID string, elements int) {
+	e.mu.Lock()
+	st := e.studyStates[studyID]
+	st.elements, st.solved = elements, false
+	e.studyStates[studyID] = st
+	e.mu.Unlock()
+}
+
+// markStudySolved marks a study solved with its final element count.
+func (e *Engine) markStudySolved(studyID string, elements int) {
+	e.mu.Lock()
+	e.studyStates[studyID] = studyRunState{solved: true, elements: elements}
+	e.mu.Unlock()
+}
+
+// reportStatus surfaces an outcome on the host status bar.
 func (e *Engine) reportStatus(msg string) { _, _ = e.api.Status().SetText(msg) }
 
-// withAnalysis runs fn under the model lock — the single mutation seam, so tree
-// refreshes always see a consistent aggregate.
+// withAnalysis runs fn under the model lock.
 func (e *Engine) withAnalysis(fn func(a *femmodel.Analysis)) {
 	e.mu.Lock()
 	defer e.mu.Unlock()

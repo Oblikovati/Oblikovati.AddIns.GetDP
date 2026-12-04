@@ -5,13 +5,13 @@ package getdp
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
+	"oblikovati.org/api/wire"
 	"oblikovati.org/getdp/getdp/femmodel"
 )
 
-// applyPanelEdit routes one control edit into the open draft (inline: no host call).
-// Unparseable numbers are ignored — the draft keeps its last valid value, and OK
-// commits only what parsed.
+// applyPanelEdit routes one control edit into the open spatial TaskPanel draft.
 func (e *Engine) applyPanelEdit(windowID, controlID, value string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -19,48 +19,35 @@ func (e *Engine) applyPanelEdit(windowID, controlID, value string) {
 		return
 	}
 	switch windowID {
-	case tpStudyID, tpSolverID:
-		e.panel.applyStudyEdit(controlID, value)
 	case tpRegionID:
 		e.panel.applyRegionEdit(controlID, value)
 	case tpConstraintID:
 		e.panel.applyConstraintEdit(controlID, value)
 	case tpAirID:
 		if e.panel.applyAirEdit(controlID, value) {
-			go e.reshowAirPanel() // mode/truncation toggle changed which controls apply
+			go e.reshowAirPanel()
 		}
-	case tpMeshID:
-		e.panel.applyMeshEdit(controlID, value)
 	}
 }
 
-// applyPanelReferences routes a referenceList change (the BC face picks) into the draft.
+// applyPanelReferences routes a PanelReferenceList update into the open spatial TaskPanel draft.
 func (e *Engine) applyPanelReferences(windowID, controlID string, refs []string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.panel == nil || e.panel.id != windowID || controlID != "faces" {
+	if e.panel == nil || e.panel.id != windowID {
 		return
 	}
-	e.panel.constraint.Faces = decodeSelectedFaces(refs)
-}
-
-// applyStudyEdit mutates the TP-1/TP-12 draft.
-func (p *openPanel) applyStudyEdit(controlID, value string) {
-	switch controlID {
-	case "physics":
-		p.physics = femmodel.PhysicsKind(value)
-	case "tmax":
-		setNum(&p.solver.TMax, value)
-	case "dt":
-		setNum(&p.solver.DT, value)
-	case "theta":
-		setNum(&p.solver.Theta, value)
-	case "initial":
-		setNum(&p.solver.Initial, value)
+	switch {
+	case windowID == tpConstraintID && controlID == "faces":
+		e.panel.constraint.Faces = decodeSelectedFaces(refs)
+	case windowID == tpRegionID && controlID == "bodies":
+		e.panel.region.Bodies = decodeSelectedBodies(refs, e.panel.solids)
+	case windowID == tpAirID && controlID == "bodies":
+		e.panel.air.Bodies = decodeSelectedBodies(refs, e.panel.solids)
 	}
 }
 
-// applyRegionEdit mutates the TP-2 draft.
+// applyRegionEdit mutates the Region TaskPanel draft.
 func (p *openPanel) applyRegionEdit(controlID, value string) {
 	switch controlID {
 	case "name":
@@ -78,7 +65,7 @@ func (p *openPanel) applyRegionEdit(controlID, value string) {
 	}
 }
 
-// applyConstraintEdit mutates the TP-4/TP-6 draft.
+// applyConstraintEdit mutates the Boundary Condition TaskPanel draft.
 func (p *openPanel) applyConstraintEdit(controlID, value string) {
 	switch controlID {
 	case "name":
@@ -92,9 +79,8 @@ func (p *openPanel) applyConstraintEdit(controlID, value string) {
 	}
 }
 
-// applyAirEdit mutates the TP-3 draft and reports whether the change alters which controls
-// apply (a mode switch, or toggling the infinite shell), so the caller re-renders the panel.
-func (p *openPanel) applyAirEdit(controlID, value string) (reRender bool) {
+// applyAirEdit mutates the Air Region TaskPanel draft and reports whether visible controls changed.
+func (p *openPanel) applyAirEdit(controlID, value string) bool {
 	switch controlID {
 	case "mode":
 		if m := parseAirMode(value); m != p.air.Mode {
@@ -104,14 +90,7 @@ func (p *openPanel) applyAirEdit(controlID, value string) (reRender bool) {
 	case "padding":
 		setNum(&p.air.PaddingFactor, value)
 	case "infshell":
-		want := femmodel.TruncationPaddedBox
-		if value == "true" {
-			want = femmodel.TruncationInfiniteShell
-		}
-		if want != p.air.Truncation {
-			p.air.Truncation = want
-			return true
-		}
+		return p.applyAirShellToggle(value == "true")
 	case "rint":
 		setNum(&p.air.ShellRint, value)
 	case "rext":
@@ -120,25 +99,42 @@ func (p *openPanel) applyAirEdit(controlID, value string) (reRender bool) {
 	return false
 }
 
-// applyMeshEdit mutates the TP-11 draft.
-func (p *openPanel) applyMeshEdit(controlID, value string) {
-	switch controlID {
-	case "size":
-		setNum(&p.mesh.SizeModelUnits, value)
-	case "secondorder":
-		p.mesh.SecondOrder = value == "true"
+// applyAirShellToggle updates the infinite-shell truncation mode and reports whether it changed.
+func (p *openPanel) applyAirShellToggle(enabled bool) bool {
+	want := femmodel.TruncationPaddedBox
+	if enabled {
+		want = femmodel.TruncationInfiniteShell
 	}
+	if want == p.air.Truncation {
+		return false
+	}
+	p.air.Truncation = want
+	return true
 }
 
-// setNum parses a numeric edit into dst, keeping the previous value on bad input.
+// setNum parses a numeric edit (with optional trailing unit suffix) into dst.
 func setNum(dst *float64, value string) {
-	if v, err := strconv.ParseFloat(value, 64); err == nil {
+	fields := strings.Fields(strings.TrimSpace(value))
+	if len(fields) == 0 {
+		return
+	}
+	if v, err := strconv.ParseFloat(fields[0], 64); err == nil {
 		*dst = v
 	}
 }
 
-// closePanel commits (Accepted) or discards the open draft, then redraws the tree.
-// Runs OFF the session goroutine (commit + redraw are host calls).
+// setInt parses an integer edit into dst, preserving the prior value on invalid input.
+func setInt(dst *int, value string) {
+	fields := strings.Fields(strings.TrimSpace(value))
+	if len(fields) == 0 {
+		return
+	}
+	if v, err := strconv.Atoi(fields[0]); err == nil {
+		*dst = v
+	}
+}
+
+// closePanel commits (accepted) or discards the open TaskPanel draft, then refreshes tree and glyphs.
 func (e *Engine) closePanel(windowID string, accepted bool) {
 	e.mu.Lock()
 	p := e.panel
@@ -157,20 +153,47 @@ func (e *Engine) closePanel(windowID string, accepted bool) {
 		return
 	}
 	if accepted {
+		e.markStudyDirty(p.studyID)
 		e.refreshTree()
 		e.refreshGlyphs()
 	}
 }
 
-// commitPanel folds an accepted draft into the aggregate (caller holds the lock).
+// applyAndContinuePanel commits a new BC via "+" and resets its face list for the next pick.
+func (e *Engine) applyAndContinuePanel(windowID string) {
+	e.mu.Lock()
+	p := e.panel
+	if p == nil || p.id != windowID || p.id != tpConstraintID || !p.isNew {
+		e.mu.Unlock()
+		return
+	}
+	err := commitPanel(e.analysis, p)
+	studyID := p.studyID
+	p.constraint.Faces = nil
+	spec := wire.TaskPanelSpec{
+		ID:            tpConstraintID,
+		Title:         fmt.Sprintf("Boundary Condition — %s", p.constraint.Kind),
+		ApplyNewLabel: "+",
+		Controls:      constraintControls(p.constraint),
+	}
+	e.mu.Unlock()
+	if err != nil {
+		e.reportStatus("GetDP: " + err.Error())
+		return
+	}
+	e.markStudyDirty(studyID)
+	e.refreshTree()
+	e.refreshGlyphs()
+	_, _ = e.api.TaskPanels().Update(spec)
+}
+
+// commitPanel folds an accepted spatial TaskPanel draft into the aggregate (caller holds lock).
 func commitPanel(a *femmodel.Analysis, p *openPanel) error {
 	s, err := a.StudyByID(p.studyID)
 	if err != nil {
 		return err
 	}
 	switch p.id {
-	case tpStudyID, tpSolverID:
-		return commitStudyDraft(s, p)
 	case tpRegionID:
 		return s.UpdateRegion(p.region)
 	case tpConstraintID:
@@ -178,25 +201,9 @@ func commitPanel(a *femmodel.Analysis, p *openPanel) error {
 	case tpAirID:
 		s.Solver.Air = p.air
 		return nil
-	case tpMeshID:
-		s.Mesh = p.mesh
-		return nil
+	default:
+		return fmt.Errorf("unknown task panel id %q (expected region, constraint, or air)", p.id)
 	}
-	return fmt.Errorf("unknown panel %q", p.id)
-}
-
-// commitStudyDraft applies TP-1/TP-12: a physics switch resets defaults and drops
-// now-incompatible constraints (reported, not silent); time-grid edits apply directly.
-func commitStudyDraft(s *femmodel.Study, p *openPanel) error {
-	if p.id == tpStudyID && p.physics != s.Solver.Physics {
-		dropped := s.SetPhysics(p.physics)
-		if len(dropped) > 0 {
-			return fmt.Errorf("physics switched to %s; %d incompatible boundary condition(s) removed", p.physics, len(dropped))
-		}
-		return nil
-	}
-	s.Solver = p.solver
-	return nil
 }
 
 // commitConstraintDraft appends or updates the BC draft.

@@ -10,7 +10,7 @@ import (
 )
 
 // onCommandStarted dispatches our registered commands. Everything that makes host
-// calls (panels, tree redraws, meshing, solving) runs OFF the session goroutine.
+// calls (dialogs, panels, tree redraws, meshing, solving) runs OFF the session goroutine.
 func (e *Engine) onCommandStarted(ev []byte) {
 	var c struct {
 		Command string `json:"command"`
@@ -28,6 +28,8 @@ func (e *Engine) dispatchCommand(id string) {
 		e.launchStudy()
 	case StopSolveCommandID:
 		e.stopStudy()
+	case FinishGetDPCommandID:
+		go e.exitEnvironment()
 	case NewElectrokineticsCommandID:
 		go e.addStudy(femmodel.PhysicsElectrokinetics)
 	case NewThermalCommandID:
@@ -36,20 +38,22 @@ func (e *Engine) dispatchCommand(id string) {
 		go e.addStudy(femmodel.PhysicsThermalTransient)
 	case GenerateMeshCommandID:
 		go e.meshOnly()
-	case DemoBusbarCommandID, DemoHeatSinkCommandID, DemoCapacitorCommandID:
-		go e.buildDemo(id)
 	default:
-		e.dispatchEditorCommand(id)
+		e.dispatchSecondaryCommand(id)
 	}
 }
 
-// dispatchEditorCommand routes the study mutators and flyout heads.
-func (e *Engine) dispatchEditorCommand(id string) {
+// dispatchSecondaryCommand routes demos, study mutators, and flyout heads.
+func (e *Engine) dispatchSecondaryCommand(id string) {
 	switch id {
+	case DemoBusbarCommandID, DemoHeatSinkCommandID, DemoCapacitorCommandID:
+		go e.buildDemo(id)
 	case NewStudyCommandID:
 		go e.reportStatus("New Study: pick a physics from the flyout (Electrokinetics / Thermal / Thermal Transient).")
 	case AddBCCommandID:
 		go e.reportStatus("Boundary Condition: pick a kind from the flyout, with the target faces selected.")
+	case DemosCommandID:
+		go e.reportStatus("Demos: pick a tutorial from the flyout (Busbar / Heat Sink / Capacitor).")
 	case DuplicateStudyCommandID:
 		go e.duplicateActive()
 	case SetActiveStudyCommandID:
@@ -59,25 +63,32 @@ func (e *Engine) dispatchEditorCommand(id string) {
 	}
 }
 
-// dispatchWindowCommand routes the panel and window openers.
+// dispatchWindowCommand routes the settings modals, spatial task panels, and dock openers.
 func (e *Engine) dispatchWindowCommand(id string) {
 	switch id {
 	case StudySettingsCommandID:
-		go e.openStudyPanel(e.activeStudyID())
+		go e.openStudySettingsModal(e.activeStudyID())
+	case MeshSettingsCommandID:
+		go e.openMeshSettingsModal(e.activeStudyID())
+	case SolverSettingsCommandID:
+		go e.openSolverSettingsModal(e.activeStudyID())
 	case EditRegionsCommandID, EditMaterialsCommandID:
 		go e.openFirstRegionPanel()
 	case AirRegionCommandID:
 		go e.openAirPanel(e.activeStudyID())
-	case MeshSettingsCommandID:
-		go e.openMeshPanel(e.activeStudyID())
-	case SolverSettingsCommandID:
-		go e.openSolverPanel(e.activeStudyID())
 	case ShowTreeCommandID:
 		go func() { _ = e.ShowStudyTree() }()
 	case ShowMonitorCommandID:
 		go e.showMonitor("idle", nil)
 	default:
 		e.dispatchAddBC(id)
+	}
+}
+
+// exitEnvironment leaves the GetDP Parallel Environment and restores the modeling layout.
+func (e *Engine) exitEnvironment() {
+	if _, err := e.api.UI().ExitParallelEnvironment(); err != nil {
+		e.reportStatus("GetDP: exit environment: " + err.Error())
 	}
 }
 
@@ -102,27 +113,35 @@ func (e *Engine) activeStudyID() string {
 	return e.analysis.Active().ID()
 }
 
-// addStudy appends a study of the given physics, redraws, and opens its TP-1.
+// addStudy appends a study of the given physics, redraws, and opens its Study Settings modal.
 func (e *Engine) addStudy(kind femmodel.PhysicsKind) {
 	var id string
 	e.withAnalysis(func(a *femmodel.Analysis) { id = a.AddStudy(kind).ID() })
+	e.markStudyDirty(id)
 	e.refreshTree()
-	e.openStudyPanel(id)
+	e.openStudySettingsModal(id)
 }
 
 // duplicateActive copies the active study.
 func (e *Engine) duplicateActive() {
+	var id string
 	var err error
-	e.withAnalysis(func(a *femmodel.Analysis) { _, err = a.DuplicateStudy(a.Active().ID()) })
+	e.withAnalysis(func(a *femmodel.Analysis) {
+		cp, dupErr := a.DuplicateStudy(a.Active().ID())
+		if dupErr == nil {
+			id = cp.ID()
+		}
+		err = dupErr
+	})
 	if err != nil {
 		e.reportStatus("GetDP: " + err.Error())
 		return
 	}
+	e.markStudyDirty(id)
 	e.refreshTree()
 }
 
-// setActiveFromSelection activates the tree-selected study (the ribbon path; the tree
-// menu routes directly).
+// setActiveFromSelection activates the tree-selected study.
 func (e *Engine) setActiveFromSelection() {
 	e.mu.Lock()
 	node := e.selectedNode
@@ -135,8 +154,7 @@ func (e *Engine) setActiveFromSelection() {
 	e.mutateStudyFromNode("study:"+id, "setactive")
 }
 
-// openFirstRegionPanel opens TP-2 for the active study's first region (the tree's
-// per-region Edit reaches the others).
+// openFirstRegionPanel opens the Region task panel for the active study's first region.
 func (e *Engine) openFirstRegionPanel() {
 	e.mu.Lock()
 	regions := e.analysis.Active().Regions()
@@ -149,8 +167,7 @@ func (e *Engine) openFirstRegionPanel() {
 }
 
 // addConstraintFromSelection snapshots the current face selection into a new BC draft
-// of the given kind and opens its editor. Kind×physics compatibility is checked up
-// front so the panel never opens for an impossible combination.
+// of the given kind and opens its live-picking task panel.
 func (e *Engine) addConstraintFromSelection(kind femmodel.ConstraintKind) {
 	e.mu.Lock()
 	active := e.analysis.Active()
@@ -165,18 +182,17 @@ func (e *Engine) addConstraintFromSelection(kind femmodel.ConstraintKind) {
 		e.reportStatus("GetDP: read selection: " + err.Error())
 		return
 	}
-	c := femmodel.ConstraintObject{Kind: kind, Faces: decodeSelectedFaces(sel.Refs)}
-	c.Name = defaultBCName(kind)
+	c := femmodel.ConstraintObject{
+		Kind: kind, Name: defaultBCName(kind), Faces: decodeSelectedFaces(sel.Refs),
+	}
 	e.showConstraintPanel(studyID, c, true)
 }
 
 // checkKindAllowed reproduces the femmodel gate for the pre-panel check.
 func checkKindAllowed(p femmodel.PhysicsKind, k femmodel.ConstraintKind) error {
-	probe := femmodel.ConstraintObject{Kind: k}
 	s := femmodel.NewAnalysis().Active()
-	dropped := s.SetPhysics(p)
-	_ = dropped
-	_, err := s.AddConstraint(probe)
+	_ = s.SetPhysics(p)
+	_, err := s.AddConstraint(femmodel.ConstraintObject{Kind: k})
 	return err
 }
 

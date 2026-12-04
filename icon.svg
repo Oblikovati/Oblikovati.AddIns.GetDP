@@ -1,9 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Oblikovati GetDP">
-  <rect width="64" height="64" rx="12" fill="#1f2430"/>
-  <!-- coil cross-section (copper) with magnetic field lines threading it -->
-  <ellipse cx="32" cy="40" rx="14" ry="6" fill="none" stroke="#e08b3d" stroke-width="4"/>
-  <!-- field lines: nested loops through the coil core -->
-  <path d="M32 46 C 18 46 14 30 14 22 C 14 14 22 12 26 18 C 29 22 30 30 30 34" fill="none" stroke="#3b82f6" stroke-width="2.5" stroke-linecap="round"/>
-  <path d="M32 46 C 46 46 50 30 50 22 C 50 14 42 12 38 18 C 35 22 34 30 34 34" fill="none" stroke="#3b82f6" stroke-width="2.5" stroke-linecap="round"/>
-  <path d="M32 34 V 12 M28 16 l4 -4 4 4" fill="none" stroke="#3ddc97" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="GetDP Electromagnetics &amp; Thermal">
+  <title>GetDP Electromagnetics &amp; Thermal</title>
+  <desc>2.5D copper busbar carrying electric current J with Teal magnetic flux ring and Thermal gradient.</desc>
+  <g id="layer-body">
+    <polygon class="f-icon-surf-top s-icon-surf-stroke" points="32,20 50,29 32,38 14,29" fill="#FDE08A" stroke="#2E1D05" stroke-width="2.0" stroke-linejoin="round"/>
+    <polygon class="f-icon-surf-front s-icon-surf-stroke" points="14,29 32,38 32,52 14,43" fill="#F59E0B" stroke="#2E1D05" stroke-width="2.0" stroke-linejoin="round"/>
+    <polygon class="f-icon-surf-side s-icon-surf-stroke" points="50,29 32,38 32,52 50,43" fill="#C47805" stroke="#2E1D05" stroke-width="2.0" stroke-linejoin="round"/>
+  </g>
+  <g id="layer-accent">
+    <ellipse cx="32" cy="34" rx="24" ry="11" fill="none" class="s-accent-selection-bright" stroke="#2DD4BF" stroke-width="2.6" stroke-dasharray="5 3"/>
+    <path d="M20,25 L42,36 M36,37 L43,36.5 L40,30" fill="none" class="s-icon-mod-stroke" stroke="#1D1840" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="20" cy="25" r="3.2" class="f-icon-mod-front" fill="#8172FA"/>
+  </g>
 </svg>

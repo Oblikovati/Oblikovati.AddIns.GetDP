@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="Solve GetDP Study">
+  <title>Solve GetDP Study</title>
+  <desc>Execute GetDP solver and stream residuals to Run Monitor.</desc>
+  <g id="layer-body">
+    <polygon class="f-icon-surf-top s-icon-surf-stroke" points="15,8.0 24.5,12.8 15,17.6 5.5,12.8" fill="#FDE08A" stroke="#2E1D05" stroke-width="1.15" stroke-linejoin="round"/>
+    <polygon class="f-icon-surf-front s-icon-surf-stroke" points="5.5,12.8 15,17.6 15,27.1 5.5,22.3" fill="#F59E0B" stroke="#2E1D05" stroke-width="1.15" stroke-linejoin="round"/>
+    <polygon class="f-icon-surf-side s-icon-surf-stroke" points="24.5,12.8 15,17.6 15,27.1 24.5,22.3" fill="#C47805" stroke="#2E1D05" stroke-width="1.15" stroke-linejoin="round"/>
+  </g>
+  <g id="layer-accent">
+    <ellipse cx="15" cy="16.5" rx="11.2" ry="5.0" fill="none" class="s-accent-selection-bright" stroke="#2DD4BF" stroke-width="1.45" stroke-dasharray="3 1.8"/>
+  </g>
+  <g id="layer-badge">
+    <circle class="f-icon-cutout" cx="25.0" cy="25.0" r="5.8" fill="#121317"/>
+    <circle class="f-status-success" cx="25.0" cy="25.0" r="4.6" fill="#22C55E" stroke="#0B2E18" stroke-width="0.9"/>
+    <polygon points="23.6,22.7 27.4,25.0 23.6,27.3" fill="#FFFFFF"/>
+  </g>
+</svg>

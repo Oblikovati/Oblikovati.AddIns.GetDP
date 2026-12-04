@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="Electrokinetics (DC/AC Conduction)">
+  <title>Electrokinetics (DC/AC Conduction)</title>
+  <desc>Voltage, current density J, and Joule loss.</desc>
+  <g id="layer-body">
+    <rect x="2" y="5.5" width="12" height="5" rx="1" class="f-icon-surf-front s-icon-surf-stroke" fill="#F59E0B" stroke="#2E1D05" stroke-width="0.95"/>
+  </g>
+  <g id="layer-accent">
+    <path d="M9.2,1.8 L6.4,7.5 H9.4 L6.8,14.2" fill="none" class="s-accent-selection-bright" stroke="#2DD4BF" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

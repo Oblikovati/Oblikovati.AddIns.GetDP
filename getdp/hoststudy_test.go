@@ -180,8 +180,8 @@ func TestRunStudyOnHostDrivesFullPipeline(t *testing.T) {
 		wire.MethodBodyList,
 		wire.MethodBodyCalculateFacets,
 		wire.MethodFaceCalculateFacets,
-		wire.MethodClientGraphicsRegisterMapper,
 		wire.MethodClientGraphicsSet,
+		wire.MethodClientGraphicsSetLegend,
 	} {
 		if !b.saw(m) {
 			t.Errorf("study never called %q", m)

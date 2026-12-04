@@ -91,6 +91,7 @@ func (e *Engine) RunStudyOnHost(ctx context.Context) (*StudyResult, error) {
 		ProPath: "study.pro", MshPath: "study.msh",
 		Resolution: staged.outs.Resolution, PostOps: staged.outs.PostOps, Dir: staged.dir,
 	})
+	e.recordSolverLog(log)
 	e.showMonitor("post-processing…", tailLines(log, 12))
 	if err != nil {
 		return nil, err
@@ -313,7 +314,7 @@ func (e *Engine) collectResults(in runInputs, staged *stagedStudy) (*StudyResult
 		if err != nil {
 			return nil, err
 		}
-		if err := e.renderScalarField(staged.mesh, nodal, lo, hi, in.needsAir()); err != nil {
+		if err := e.renderScalarField(in.physics, field, staged.mesh, nodal, lo, hi, in.needsAir()); err != nil {
 			return nil, err
 		}
 		res.FieldLabel, res.FieldUnit, res.FieldMin, res.FieldMax = field.Label, field.Unit, lo, hi
@@ -329,7 +330,7 @@ func (e *Engine) collectResults(in runInputs, staged *stagedStudy) (*StudyResult
 
 // meshOnly runs just the meshing half (the Generate Mesh command) and reports counts.
 func (e *Engine) meshOnly() {
-	in := e.snapshotRun()
+	studyID, in := e.activeStudyID(), e.snapshotRun()
 	bins, err := findSolverBinaries()
 	if err != nil {
 		e.reportStatus("GetDP: " + err.Error())
@@ -342,6 +343,12 @@ func (e *Engine) meshOnly() {
 		return
 	}
 	defer os.RemoveAll(dir)
+	e.reportMeshOutcome(studyID, mesh)
+}
+
+func (e *Engine) reportMeshOutcome(studyID string, mesh *TetMesh) {
+	e.markStudyMeshed(studyID, len(mesh.Elements))
+	e.refreshTree()
 	msg := fmt.Sprintf("GetDP mesh: %d nodes, %d tetrahedra", len(mesh.Nodes), len(mesh.Elements))
 	e.showMonitor(msg, nil)
 	e.reportStatus(msg)
